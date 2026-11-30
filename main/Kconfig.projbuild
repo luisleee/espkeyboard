@@ -1,0 +1,52 @@
+# Modified for the standalone ESP32-S3 keyboard project, 2026.
+menu "ESP KeyBoard Example"
+
+    menu "USB Configuration"
+        config TUSB_VID
+            hex "USB Device VID"
+            default 0x303A
+        config TUSB_PID
+            hex "USB Device PID"
+            default 0x8000
+        config TUSB_MANUFACTURER
+            string "USB Device Manufacture"
+            default "Espressif"
+        config TUSB_PRODUCT
+            string "Product Name"
+            default "HID Demo"
+    endmenu
+
+    menu "Wireless Configuration"
+        config LIGHT_SLEEP_TIMEOUT_MS
+            int "Light Sleep Timeout"
+            default 60000
+            help
+                "Time to enter light sleep mode and close all light when no key is pressed"
+
+        config ESP_MAX_CPU_FREQ_MHZ
+            int "PM max CPU frequency (MHz) for BLE HID"
+            default 240
+            help
+                Maximum CPU frequency used by esp_pm_configure() when BLE HID is active.
+
+        config ESP_MIN_CPU_FREQ_MHZ
+            int "PM min CPU frequency (MHz) for BLE HID"
+            default 160
+            help
+                Minimum CPU frequency used by esp_pm_configure() when BLE HID is active.
+    endmenu
+
+    config KEYBOARD_BATTERY_ADC_ENABLE
+        bool "Enable battery ADC monitor"
+        default y
+        help
+            Enables the ADC battery monitor task and BLE battery level reporting.
+
+    config KEYBOARD_KEY_OUTPUT_SWITCH_ENABLE
+        bool "Enable key-based output mode switch"
+        default y
+        help
+            Enables QK_OUTPUT_USB / QK_OUTPUT_BLUETOOTH
+            keycodes to switch HID output mode.
+
+endmenu

@@ -1,0 +1,82 @@
+dependencies:
+  espressif/adc_battery_estimation:
+    dependencies:
+    - name: idf
+      version: '>=5.0'
+    - name: espressif/cmake_utilities
+      version: '*'
+    source:
+      path: components/adc_battery_estimation
+      type: local
+    version: 0.3.0
+  espressif/cmake_utilities:
+    component_hash: 351350613ceafba240b761b4ea991e0f231ac7a9f59a9ee901f751bddc0bb18f
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.1'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.5.3
+  espressif/led_strip:
+    component_hash: 027f68f2b57b0dca1d68dff6cc1139d9093825aa808c2bc3ca42bb2ce530fce9
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 3.1.1
+  espressif/tinyusb:
+    component_hash: a40b7f67df6ac254a4afd96c6401cc56f2059ae747d6d7e66b568bca53ad0edc
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s2
+    - esp32s3
+    - esp32p4
+    - esp32h4
+    - esp32s31
+    version: 0.19.0~3
+  idf:
+    source:
+      type: idf
+    version: 6.1.0
+  keyboard_button:
+    dependencies: []
+    source:
+      path: components/keyboard_button
+      type: local
+    version: 1.0.2
+  lijunru-hub/keyboard_rgb_matrix:
+    component_hash: 7f9351ed228ddd338d2755735d38c8e0abde743c87a5041d174b8a34cb477ac0
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    - name: espressif/led_strip
+      registry_url: https://components.espressif.com
+      require: private
+      version: ^3.0.0
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 0.2.0
+direct_dependencies:
+- espressif/adc_battery_estimation
+- espressif/cmake_utilities
+- espressif/led_strip
+- espressif/tinyusb
+- idf
+- keyboard_button
+- lijunru-hub/keyboard_rgb_matrix
+manifest_hash: 60cf8172a5aeda32ff5c201a286f47831128dc19289eeaeb5cf8a7a5338148f9
+target: esp32s3
+version: 3.0.0
