@@ -14,15 +14,16 @@ extern "C" {
 #endif
 
 typedef enum {
-    TINYUSB_HID_REPORT = 0,
-    BLE_HID_REPORT,
-    BTN_REPORT_TYPE_MAX,
-} btn_report_type_t;
-
-typedef enum {
     RGB_MATRIX = 0,
     LAMP_ARRAY_MATRIX,
 } light_type_t;
+
+typedef enum {
+    BACKLIGHT_MODE_NORMAL = 0,
+    BACKLIGHT_MODE_PREDICT,
+    BACKLIGHT_MODE_OFF,
+    BACKLIGHT_MODE_MAX,
+} backlight_mode_t;
 
 /**
  * @brief Button progress function.
@@ -32,25 +33,21 @@ typedef enum {
 void btn_progress(keyboard_btn_report_t kbd_report);
 
 /**
- * @brief Switch HID report transport at runtime.
- *
- * @param new_type New report transport type.
- */
-esp_err_t keyboard_switch_report_type(btn_report_type_t new_type);
-
-/**
- * @brief Set the report type for button progress.
- *
- * @param type Button report type.
- */
-void btn_progress_set_report_type(btn_report_type_t type);
-
-/**
  * @brief Set the light type for button progress.
  *
  * @param type Light type.
  */
 void btn_progress_set_light_type(light_type_t type);
+
+/**
+ * @brief Set the active backlight mode (Normal RGB / Prediction / Off).
+ */
+void btn_progress_set_backlight_mode(backlight_mode_t mode);
+
+/**
+ * @brief Get the active backlight mode.
+ */
+backlight_mode_t btn_progress_get_backlight_mode(void);
 
 /**
  * @brief Function to handle light progress.

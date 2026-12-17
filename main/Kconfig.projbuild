@@ -16,37 +16,21 @@ menu "ESP KeyBoard Example"
             default "HID Demo"
     endmenu
 
-    menu "Wireless Configuration"
-        config LIGHT_SLEEP_TIMEOUT_MS
-            int "Light Sleep Timeout"
-            default 60000
+    menu "Input Prediction Configuration"
+        config KEYBOARD_PREDICT_IDLE_MS
+            int "Pause duration before showing predictions (ms)"
+            default 700
+            range 100 5000
             help
-                "Time to enter light sleep mode and close all light when no key is pressed"
+                Time to wait after the last keypress before highlighting predicted next keys
+                in Input Prediction Mode.
 
-        config ESP_MAX_CPU_FREQ_MHZ
-            int "PM max CPU frequency (MHz) for BLE HID"
-            default 240
+        config KEYBOARD_PREDICT_BUFFER_SIZE
+            int "Input history buffer length (characters)"
+            default 64
+            range 8 256
             help
-                Maximum CPU frequency used by esp_pm_configure() when BLE HID is active.
-
-        config ESP_MIN_CPU_FREQ_MHZ
-            int "PM min CPU frequency (MHz) for BLE HID"
-            default 160
-            help
-                Minimum CPU frequency used by esp_pm_configure() when BLE HID is active.
+                Number of recent characters retained in the prediction history buffer.
     endmenu
-
-    config KEYBOARD_BATTERY_ADC_ENABLE
-        bool "Enable battery ADC monitor"
-        default y
-        help
-            Enables the ADC battery monitor task and BLE battery level reporting.
-
-    config KEYBOARD_KEY_OUTPUT_SWITCH_ENABLE
-        bool "Enable key-based output mode switch"
-        default y
-        help
-            Enables QK_OUTPUT_USB / QK_OUTPUT_BLUETOOTH
-            keycodes to switch HID output mode.
 
 endmenu

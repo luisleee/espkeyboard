@@ -5,9 +5,13 @@
  */
 
 #include <stdio.h>
+#include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_idf_version.h"
+#if CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "keyboard_button.h"
 #include "bsp/keyboard.h"
 #include "bsp/lightmap.h"
@@ -42,6 +46,10 @@ esp_err_t bsp_keyboard_init(keyboard_btn_handle_t *kbd_handle, keyboard_btn_conf
 
 static led_strip_handle_t s_led_strip = NULL;
 static bool s_led_enable = false;
+#if CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t s_led_pm_lock = NULL;
+static bool s_led_pm_lock_acquired = false;
+#endif
 
 esp_err_t bsp_ws2812_init(led_strip_handle_t *led_strip)
 {
@@ -52,13 +60,21 @@ esp_err_t bsp_ws2812_init(led_strip_handle_t *led_strip)
         return ESP_OK;
     }
 
+    gpio_hold_dis(KBD_WS2812_POWER_IO);
+    gpio_set_level(KBD_WS2812_POWER_IO, 1);
     gpio_config_t io_conf = {
         .pin_bit_mask = 1ULL << KBD_WS2812_POWER_IO,
-                             .mode = GPIO_MODE_OUTPUT_OD,
-                             .pull_down_en = 0,
-                             .pull_up_en = 0,
+        .mode = GPIO_MODE_OUTPUT_OD,
+        .pull_down_en = 0,
+        .pull_up_en = 0,
     };
     gpio_config(&io_conf);
+
+#if CONFIG_PM_ENABLE
+    if (!s_led_pm_lock) {
+        ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "ws2812", &s_led_pm_lock));
+    }
+#endif
 
     /* LED strip initialization with the GPIO and pixels number*/
     led_strip_config_t strip_config = {
@@ -69,15 +85,16 @@ esp_err_t bsp_ws2812_init(led_strip_handle_t *led_strip)
         .flags.invert_out = false, // whether to invert the output signal (useful when your hardware has a level inverter)
     };
 
-    // LED strip backend configuration: SPI
-    led_strip_spi_config_t spi_config = {
-        .clk_src = SPI_CLK_SRC_XTAL, // different clock source can lead to different power consumption
-        .flags.with_dma = true,         // Using DMA can improve performance and help drive more LEDs
-        .spi_bus = SPI2_HOST,           // SPI bus ID
+    // LED strip backend configuration: RMT with DMA for accurate WS2812 timing
+    led_strip_rmt_config_t rmt_config = {
+        .clk_src = RMT_CLK_SRC_DEFAULT,
+        .resolution_hz = 10 * 1000 * 1000, // 10MHz resolution (0.1us per tick)
+        .mem_block_symbols = 1024,         // DMA block size
+        .flags.with_dma = true,
     };
 
     // LED Strip object handle
-    ESP_ERROR_CHECK(led_strip_new_spi_device(&strip_config, &spi_config, &s_led_strip));
+    ESP_ERROR_CHECK(led_strip_new_rmt_device(&strip_config, &rmt_config, &s_led_strip));
 
     if (led_strip) {
         *led_strip = s_led_strip;
@@ -87,15 +104,27 @@ esp_err_t bsp_ws2812_init(led_strip_handle_t *led_strip)
 
 esp_err_t bsp_ws2812_enable(bool enable)
 {
-    if (!enable) {
-        gpio_hold_dis(KBD_WS2812_POWER_IO);
+#if CONFIG_PM_ENABLE
+    if (enable && s_led_pm_lock && !s_led_pm_lock_acquired) {
+        /* Block light sleep while LEDs are powered on so sleep GPIO isolation
+         * does not float/pull up GPIO0 (WS2812 DIN) and corrupt LED frames. */
+        ESP_ERROR_CHECK(esp_pm_lock_acquire(s_led_pm_lock));
+        s_led_pm_lock_acquired = true;
     }
+#endif
+    gpio_hold_dis(KBD_WS2812_POWER_IO);
     gpio_set_level(KBD_WS2812_POWER_IO, !enable);
     /*!< Make output stable in light sleep */
     if (enable) {
         gpio_hold_en(KBD_WS2812_POWER_IO);
     }
     s_led_enable = enable;
+#if CONFIG_PM_ENABLE
+    if (!enable && s_led_pm_lock && s_led_pm_lock_acquired) {
+        ESP_ERROR_CHECK(esp_pm_lock_release(s_led_pm_lock));
+        s_led_pm_lock_acquired = false;
+    }
+#endif
     return ESP_OK;
 }
 

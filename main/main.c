@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
- * Modified for the standalone ESP32-S3 keyboard project, 2026.
+ * Modified for the standalone ESP32-S3 USB keyboard project, 2026.
  */
 #include <stdio.h>
 #include "sdkconfig.h"
@@ -14,39 +14,24 @@
 #include "esp_log.h"
 #include "keyboard_button.h"
 #include "nvs_flash.h"
+#include "predict_engine.h"
 #include "settings.h"
-#include "hid_transport.h"
+#include "tinyusb_hid.h"
 #include "led_strip.h"
 #include "rgb_matrix.h"
-#include "esp_timer.h"
-#if CONFIG_KEYBOARD_BATTERY_ADC_ENABLE
-#include "battery_adc.h"
-#endif
 
 static keyboard_btn_handle_t kbd_handle = NULL;
 static TaskHandle_t light_progress_task_handle = NULL;
-uint64_t last_time = 0;
 
 static void keyboard_cb(keyboard_btn_handle_t kbd_handle, keyboard_btn_report_t kbd_report, void *user_data)
 {
-    if (hid_transport_needs_ble_style_pm()) {
-        if (light_progress_task_handle &&
-                eTaskGetState(light_progress_task_handle) == eSuspended) {
-            if (rgb_matrix_is_enabled()) {
-                bsp_ws2812_enable(true);
-                rgb_matrix_set_suspend_state(false);
-                vTaskResume(light_progress_task_handle);
-            }
-        }
-        last_time = esp_timer_get_time();
-    }
-
     btn_progress(kbd_report);
 
-    /*!< Lighting with key pressed */
-    if (kbd_report.key_change_num > 0) {
+    /*!< Lighting with key pressed (normal RGB Matrix reactive/heatmap modes) */
+    if (btn_progress_get_backlight_mode() == BACKLIGHT_MODE_NORMAL && kbd_report.key_change_num > 0) {
         for (int i = 1; i <= kbd_report.key_change_num; i++) {
-            process_rgb_matrix(kbd_report.key_data[kbd_report.key_pressed_num - i].output_index, kbd_report.key_data[kbd_report.key_pressed_num - i].input_index, true);
+            process_rgb_matrix(kbd_report.key_data[kbd_report.key_pressed_num - i].output_index,
+                               kbd_report.key_data[kbd_report.key_pressed_num - i].input_index, true);
         }
     }
 }
@@ -58,14 +43,6 @@ static void light_progress_task(void *pvParameters)
             light_progress();
         }
         vTaskDelay(10 / portTICK_PERIOD_MS);
-        if (hid_transport_needs_ble_style_pm()) {
-            if (esp_timer_get_time() - last_time > CONFIG_LIGHT_SLEEP_TIMEOUT_MS * 1000) {
-                last_time = esp_timer_get_time();
-                rgb_matrix_set_suspend_state(true);
-                bsp_ws2812_enable(false);
-                vTaskSuspend(NULL);
-            }
-        }
     }
 }
 
@@ -92,22 +69,41 @@ void app_main(void)
     settings_read_parameter_from_nvs();
     sys_param_t *sys_param = settings_get_parameter();
 
-    btn_progress_set_report_type(sys_param->report_type);
-    btn_progress_set_light_type(sys_param->light_type);
-
-    rgb_matrix_enable_noeeprom();
-    rgb_matrix_mode_noeeprom(RGB_MATRIX_TYPING_HEATMAP);
-    rgb_matrix_set_speed_noeeprom(80);
-    rgb_matrix_sethsv_noeeprom(0, 255, 100);
-
-    bsp_ws2812_enable(true);
-    if (sys_param->report_type == BLE_HID_REPORT) {
-        /*!< BLE temporarily does not support lighting effects on Windows 11 and is forced to be set to RGB Matrix */
-        btn_progress_set_light_type(RGB_MATRIX);
+    if (!settings_is_rgb_default_initialized()) {
+        rgb_matrix_enable_noeeprom();
+        rgb_matrix_mode_noeeprom(RGB_MATRIX_DEFAULT_MODE);
+        rgb_matrix_set_speed_noeeprom(80);
+        rgb_matrix_sethsv(0, 255, 100);
+        sys_param->light_type = RGB_MATRIX;
+        sys_param->backlight_mode = BACKLIGHT_MODE_NORMAL;
+        settings_write_parameter_to_nvs();
+        settings_mark_rgb_default_initialized();
+    } else if (rgb_matrix_get_mode() == RGB_MATRIX_NONE || rgb_matrix_get_mode() >= RGB_MATRIX_EFFECT_MAX) {
+        uint8_t was_enabled = rgb_matrix_is_enabled();
+        rgb_matrix_enable_noeeprom();
+        rgb_matrix_mode(RGB_MATRIX_DEFAULT_MODE);
+        if (!was_enabled) {
+            rgb_matrix_disable();
+        }
     }
 
-    /*!< Init BLE/USB transport before keyboard scan */
-    ESP_ERROR_CHECK(hid_transport_init());
+    predict_engine_init(sys_param->predictor_index);
+    btn_progress_set_light_type(sys_param->light_type);
+    btn_progress_set_backlight_mode(sys_param->backlight_mode);
+
+    if (sys_param->backlight_mode == BACKLIGHT_MODE_OFF) {
+        rgb_matrix_disable_noeeprom();
+        bsp_ws2812_enable(false);
+    } else {
+        rgb_matrix_enable_noeeprom();
+        bsp_ws2812_enable(true);
+        if (sys_param->backlight_mode == BACKLIGHT_MODE_PREDICT) {
+            predict_engine_on_enter_mode();
+        }
+    }
+
+    /*!< Init USB HID transport before keyboard scan */
+    ESP_ERROR_CHECK(tinyusb_hid_init());
 
     bsp_keyboard_init(&kbd_handle, NULL);
 
@@ -118,7 +114,4 @@ void app_main(void)
     keyboard_button_register_cb(kbd_handle, cb_cfg, NULL);
 
     xTaskCreate(light_progress_task, "light_progress_task", 4096, NULL, 5, &light_progress_task_handle);
-#if CONFIG_KEYBOARD_BATTERY_ADC_ENABLE
-    battery_adc_init();
-#endif
 }
