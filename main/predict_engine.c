@@ -23,23 +23,29 @@ static const char *TAG = "predict_engine";
 #define CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE 64
 #endif
 
-/* Registered strategies: slot 0 -> F1, slot 1 -> F2, slot 2 -> F3 */
-extern const predictor_strategy_t g_predictor_english;
-extern const predictor_strategy_t g_predictor_pinyin;
-extern const predictor_strategy_t g_predictor_adaptive;
+/* Registered strategies: F1..F5 white LEDs */
+extern const predictor_strategy_t g_predictor_english_gru;
+extern const predictor_strategy_t g_predictor_pinyin_gru;
+extern const predictor_strategy_t g_predictor_pinyin_tf;
+extern const predictor_strategy_t g_predictor_pinyin_tf_med;
+extern const predictor_strategy_t g_predictor_english_tf_med;
 
 static const predictor_strategy_t *const s_strategies[] = {
-    &g_predictor_english,
-    &g_predictor_pinyin,
-    &g_predictor_adaptive,
+    &g_predictor_english_gru,
+    &g_predictor_pinyin_gru,
+    &g_predictor_pinyin_tf,
+    &g_predictor_pinyin_tf_med,
+    &g_predictor_english_tf_med,
 };
 
 #define STRATEGY_COUNT (sizeof(s_strategies) / sizeof(s_strategies[0]))
 
-static const uint16_t s_indicator_keycodes[3] = {
+static const uint16_t s_indicator_keycodes[5] = {
     KC_F1,
     KC_F2,
     KC_F3,
+    KC_F4,
+    KC_F5,
 };
 
 /* HID modifier bits (Ctrl/Shift/Alt/GUI, L/R) */
@@ -407,8 +413,8 @@ void predict_engine_render(void)
         rgb_matrix_set_color(s_kc_to_led[KC_ESC], esc_rgb.r, esc_rgb.g, esc_rgb.b);
     }
 
-    /* 4. Predictor indicator: F1/F2/F3 white LED */
-    if (active_idx < 3) {
+    /* 4. Predictor indicator: F1..F5 white LED */
+    if (active_idx < (sizeof(s_indicator_keycodes) / sizeof(s_indicator_keycodes[0]))) {
         uint8_t ind_led = s_kc_to_led[s_indicator_keycodes[active_idx]];
         if (ind_led != NO_LED) {
             rgb_matrix_set_color(ind_led, base_val, base_val, base_val);

@@ -1,0 +1,6 @@
+# ESP32-S3 16MB Flash partition table with dedicated read-only ML models partition
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x009000, 0x006000,
+phy_init, data, phy,     0x00f000, 0x001000,
+factory,  app,  factory, 0x010000, 0x1F0000,
+models,   data, 0x40,    0x200000, 0x800000,

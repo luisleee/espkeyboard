@@ -217,6 +217,8 @@ void btn_progress(keyboard_btn_report_t kbd_report)
         case KBD_KC_PREDICT_SELECT_0:
         case KBD_KC_PREDICT_SELECT_1:
         case KBD_KC_PREDICT_SELECT_2:
+        case KBD_KC_PREDICT_SELECT_3:
+        case KBD_KC_PREDICT_SELECT_4:
             if (is_new_press) {
                 uint8_t target = (uint8_t)(kc - KBD_KC_PREDICT_SELECT_0);
                 uint8_t idx = predict_engine_select_strategy(target);

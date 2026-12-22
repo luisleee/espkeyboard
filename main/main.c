@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "keyboard_button.h"
 #include "nvs_flash.h"
+#include "model_store.h"
 #include "predict_engine.h"
 #include "settings.h"
 #include "tinyusb_hid.h"
@@ -87,6 +88,7 @@ void app_main(void)
         }
     }
 
+    model_store_init();
     predict_engine_init(sys_param->predictor_index);
     btn_progress_set_light_type(sys_param->light_type);
     btn_progress_set_backlight_mode(sys_param->backlight_mode);
@@ -113,5 +115,5 @@ void app_main(void)
     };
     keyboard_button_register_cb(kbd_handle, cb_cfg, NULL);
 
-    xTaskCreate(light_progress_task, "light_progress_task", 4096, NULL, 5, &light_progress_task_handle);
+    xTaskCreate(light_progress_task, "light_progress_task", 6144, NULL, 5, &light_progress_task_handle);
 }
