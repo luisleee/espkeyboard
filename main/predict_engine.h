@@ -25,6 +25,13 @@ void predict_engine_init(uint8_t initial_predictor);
 void predict_engine_on_enter_mode(void);
 
 /**
+ * @brief Notify the engine that Input Prediction Mode was exited.
+ *
+ * Pauses background Core 1 inference until Prediction Mode is re-entered.
+ */
+void predict_engine_on_exit_mode(void);
+
+/**
  * @brief Feed a newly pressed Layer-0 keycode into the history buffer.
  *
  * Non-Shift modifiers (Ctrl/Alt/GUI) are ignored as system shortcuts.

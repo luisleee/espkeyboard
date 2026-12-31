@@ -13,6 +13,10 @@
 #include <ctype.h>
 #include <string.h>
 #include "esp_log.h"
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 static const char *TAG = "predictor_gru";
 
@@ -128,6 +132,11 @@ static void ctx_sync_state(gru_ctx_t *ctx, const char *history, size_t len)
         size_t replay_start = (nlen > GRU_REPLAY_WINDOW) ? (nlen - GRU_REPLAY_WINDOW) : 0;
         for (size_t i = replay_start; i < nlen; i++) {
             gru_step(&ctx->model, &ctx->state, gru_char_to_id(norm[i]));
+#ifdef ESP_PLATFORM
+            if (((i - replay_start + 1) & 15) == 0 && i + 1 < nlen) {
+                vTaskDelay(1);
+            }
+#endif
         }
     }
 

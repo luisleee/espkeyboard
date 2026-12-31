@@ -50,7 +50,11 @@ static uint8_t hsv_color[HSV_MAX][3] = {
 
 static void apply_backlight_mode(backlight_mode_t mode)
 {
+    backlight_mode_t prev_mode = s_backlight_mode;
     s_backlight_mode = mode;
+    if (prev_mode == BACKLIGHT_MODE_PREDICT && mode != BACKLIGHT_MODE_PREDICT) {
+        predict_engine_on_exit_mode();
+    }
     switch (mode) {
     case BACKLIGHT_MODE_NORMAL:
         ESP_LOGI(TAG, "backlight mode -> NORMAL");

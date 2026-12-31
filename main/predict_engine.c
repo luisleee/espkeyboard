@@ -1,5 +1,14 @@
 /*
  * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * Dual-core Input Prediction Engine:
+ *   - Core 0 (kbd_task / light_progress_task): key buffering, mode/timer state,
+ *     and 100Hz non-blocking LED rendering. Never runs ML inference or holds
+ *     s_lock for more than a few microseconds.
+ *   - Core 1 (predict_worker): sole owner of all mutable strategy state
+ *     (KV-Cache, GRU hidden state, local suffix Cache LM). Runs speculative
+ *     background inference while in Prediction Mode so candidates light up
+ *     with ~0ms extra delay once the user pauses.
  */
 #include "predict_engine.h"
 
@@ -9,6 +18,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "bsp/keycodes.h"
 #include "bsp/keymap.h"
 #include "rgb_matrix.h"
@@ -22,6 +32,10 @@ static const char *TAG = "predict_engine";
 #ifndef CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE
 #define CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE 64
 #endif
+
+#define PREDICT_WORKER_STACK_SIZE 6144
+#define PREDICT_WORKER_PRIORITY   3
+#define EVT_RING_SIZE             256
 
 /* Registered strategies: F1..F5 white LEDs */
 extern const predictor_strategy_t g_predictor_english_gru;
@@ -59,9 +73,21 @@ static const uint16_t s_indicator_keycodes[5] = {
 #define MOD_BIT_RGUI    (1U << 7)
 #define MOD_NON_SHIFT   (MOD_BIT_LCTRL | MOD_BIT_LALT | MOD_BIT_LGUI | MOD_BIT_RCTRL | MOD_BIT_RALT | MOD_BIT_RGUI)
 
+enum {
+    EVT_CHAR = 1,
+    EVT_RESET_ALL = 2,
+};
+
+typedef struct {
+    uint8_t type;
+    char ch;
+} pending_evt_t;
+
 static SemaphoreHandle_t s_lock = NULL;
+static TaskHandle_t s_worker_task = NULL;
 static uint8_t s_kc_to_led[256];
 
+/* Shared metadata protected by short s_lock (< 2us) */
 static char s_history[CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE + 1];
 static size_t s_history_len = 0;
 static uint8_t s_active_idx = 0;
@@ -70,8 +96,52 @@ static uint32_t s_idle_ms = CONFIG_KEYBOARD_PREDICT_IDLE_MS;
 static uint64_t s_last_input_us = 0;
 static uint64_t s_clear_flash_until_us = 0;
 static bool s_has_activity = false;
-static bool s_prediction_ready = false;
+static bool s_mode_active = false;
+
+static uint32_t s_gen = 1;
+static uint32_t s_worker_done_gen = 0;
+
+static bool s_result_ready = false;
+static bool s_result_logged = false;
+static uint32_t s_result_gen = 0;
+static uint8_t s_result_idx = 0;
+static int64_t s_result_infer_us = 0;
+static int8_t s_result_core = -1;
 static predict_result_t s_result = {0};
+
+static pending_evt_t s_evt_ring[EVT_RING_SIZE];
+static size_t s_evt_head = 0;
+static size_t s_evt_count = 0;
+
+static void evt_ring_push_locked(uint8_t type, char ch)
+{
+    if (s_evt_count >= EVT_RING_SIZE) {
+        s_evt_head = (s_evt_head + 1) % EVT_RING_SIZE;
+        s_evt_count--;
+    }
+    size_t tail = (s_evt_head + s_evt_count) % EVT_RING_SIZE;
+    s_evt_ring[tail].type = type;
+    s_evt_ring[tail].ch = ch;
+    s_evt_count++;
+}
+
+static size_t evt_ring_drain_locked(pending_evt_t *dst, size_t max_items)
+{
+    size_t n = (s_evt_count < max_items) ? s_evt_count : max_items;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = s_evt_ring[(s_evt_head + i) % EVT_RING_SIZE];
+    }
+    s_evt_head = (s_evt_head + n) % EVT_RING_SIZE;
+    s_evt_count -= n;
+    return n;
+}
+
+static inline void wake_worker(void)
+{
+    if (s_worker_task) {
+        xTaskNotifyGive(s_worker_task);
+    }
+}
 
 static void build_keycode_led_lut(void)
 {
@@ -159,25 +229,79 @@ static void history_push_locked(char ch)
     s_history[s_history_len] = '\0';
 }
 
-static void recompute_predictions_locked(void)
+/* Dedicated Core 1 worker: sole mutator of strategy state & neural inference */
+static void predict_worker_task(void *arg)
 {
-    memset(&s_result, 0, sizeof(s_result));
-    const predictor_strategy_t *strat = s_strategies[s_active_idx];
-    if (strat && strat->predict) {
-        strat->predict(s_history, s_history_len, &s_result);
-    }
-    s_prediction_ready = true;
+    (void)arg;
+    const BaseType_t core_id = xPortGetCoreID();
+    ESP_LOGI(TAG, "predict_worker started on core %d", (int)core_id);
 
-    if (s_result.count > 0) {
-        char cand_str[PREDICT_MAX_CANDIDATES * 3 + 1] = {0};
-        size_t pos = 0;
-        for (size_t i = 0; i < s_result.count && pos + 3 < sizeof(cand_str); i++) {
-            if (i > 0) {
-                cand_str[pos++] = ',';
-            }
-            cand_str[pos++] = (s_result.items[i].ch == ' ') ? '_' : s_result.items[i].ch;
+    static pending_evt_t local_evts[EVT_RING_SIZE];
+    char job_hist[CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE + 1];
+
+    while (1) {
+        size_t evt_count = 0;
+        bool run_job = false;
+        uint8_t job_idx = 0;
+        uint32_t job_gen = 0;
+        size_t job_len = 0;
+
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        evt_count = evt_ring_drain_locked(local_evts, EVT_RING_SIZE);
+        if (s_mode_active && s_has_activity && s_worker_done_gen != s_gen) {
+            run_job = true;
+            job_idx = s_active_idx;
+            job_gen = s_gen;
+            job_len = s_history_len;
+            memcpy(job_hist, s_history, job_len + 1);
         }
-        ESP_LOGI(TAG, "[%s] buf=\"%s\" -> [%s]", strat->name, s_history, cand_str);
+        xSemaphoreGive(s_lock);
+
+        if (evt_count == 0 && !run_job) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+
+        /* 1. Apply deferred resets and char updates in exact order on Core 1 */
+        for (size_t i = 0; i < evt_count; i++) {
+            if (local_evts[i].type == EVT_RESET_ALL) {
+                for (size_t s = 0; s < STRATEGY_COUNT; s++) {
+                    if (s_strategies[s] && s_strategies[s]->reset) {
+                        s_strategies[s]->reset();
+                    }
+                }
+            } else if (local_evts[i].type == EVT_CHAR) {
+                for (size_t s = 0; s < STRATEGY_COUNT; s++) {
+                    if (s_strategies[s] && s_strategies[s]->on_char) {
+                        s_strategies[s]->on_char(local_evts[i].ch);
+                    }
+                }
+            }
+        }
+
+        /* 2. Run neural/rule inference lock-free on Core 1 */
+        if (run_job) {
+            predict_result_t local_result = {0};
+            const predictor_strategy_t *strat = s_strategies[job_idx];
+            int64_t t0 = esp_timer_get_time();
+            if (strat && strat->predict) {
+                strat->predict(job_hist, job_len, &local_result);
+            }
+            int64_t dt_us = esp_timer_get_time() - t0;
+
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_worker_done_gen = job_gen;
+            if (job_gen == s_gen && job_idx == s_active_idx) {
+                s_result = local_result;
+                s_result_gen = job_gen;
+                s_result_idx = job_idx;
+                s_result_infer_us = dt_us;
+                s_result_core = (int8_t)core_id;
+                s_result_ready = true;
+                s_result_logged = false;
+            }
+            xSemaphoreGive(s_lock);
+        }
     }
 }
 
@@ -193,7 +317,13 @@ void predict_engine_init(uint8_t initial_predictor)
     s_history[0] = '\0';
     s_last_input_us = esp_timer_get_time();
     s_has_activity = false;
-    s_prediction_ready = false;
+    s_mode_active = false;
+    s_gen = 1;
+    s_worker_done_gen = 0;
+    s_result_ready = false;
+    s_result_logged = false;
+    s_evt_head = 0;
+    s_evt_count = 0;
     memset(&s_result, 0, sizeof(s_result));
 
     for (size_t i = 0; i < STRATEGY_COUNT; i++) {
@@ -202,20 +332,58 @@ void predict_engine_init(uint8_t initial_predictor)
         }
     }
 
-    ESP_LOGI(TAG, "init ok: active=%u (%s), idle=%lums, buf=%d",
+    if (!s_worker_task) {
+        BaseType_t worker_core = (portNUM_PROCESSORS > 1) ? 1 : 0;
+        BaseType_t ok = xTaskCreatePinnedToCore(
+            predict_worker_task,
+            "predict_worker",
+            PREDICT_WORKER_STACK_SIZE,
+            NULL,
+            PREDICT_WORKER_PRIORITY,
+            &s_worker_task,
+            worker_core);
+        if (ok != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create predict_worker on core %d", (int)worker_core);
+        }
+    }
+
+    ESP_LOGI(TAG, "init ok: active=%u (%s), idle=%lums, buf=%d, worker_core=%d",
              s_active_idx, s_strategies[s_active_idx]->name,
-             (unsigned long)s_idle_ms, CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE);
+             (unsigned long)s_idle_ms, CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE,
+             (portNUM_PROCESSORS > 1) ? 1 : 0);
 }
 
 void predict_engine_on_enter_mode(void)
 {
+    bool need_wake = false;
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
+    s_mode_active = true;
     s_last_input_us = esp_timer_get_time();
-    s_prediction_ready = false;
-    memset(&s_result, 0, sizeof(s_result));
     s_has_activity = (s_history_len > 0);
+    s_gen++;
+    s_result_ready = false;
+    s_result_logged = false;
+    memset(&s_result, 0, sizeof(s_result));
+    need_wake = (s_has_activity || s_evt_count > 0);
+    if (s_lock) {
+        xSemaphoreGive(s_lock);
+    }
+    if (need_wake) {
+        wake_worker();
+    }
+}
+
+void predict_engine_on_exit_mode(void)
+{
+    if (s_lock) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    s_mode_active = false;
+    s_result_ready = false;
+    s_result_logged = false;
+    memset(&s_result, 0, sizeof(s_result));
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
@@ -228,6 +396,7 @@ void predict_engine_on_key_press(uint16_t kc, uint8_t modifier)
         return;
     }
 
+    bool need_wake = false;
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
@@ -242,11 +411,7 @@ void predict_engine_on_key_press(uint16_t kc, uint8_t modifier)
         char ch = keycode_to_char(kc);
         if (ch != 0) {
             history_push_locked(ch);
-            for (size_t i = 0; i < STRATEGY_COUNT; i++) {
-                if (s_strategies[i] && s_strategies[i]->on_char) {
-                    s_strategies[i]->on_char(ch);
-                }
-            }
+            evt_ring_push_locked(EVT_CHAR, ch);
             updated = true;
         }
     }
@@ -254,12 +419,18 @@ void predict_engine_on_key_press(uint16_t kc, uint8_t modifier)
     if (updated) {
         s_last_input_us = esp_timer_get_time();
         s_has_activity = (s_history_len > 0);
-        s_prediction_ready = false;
+        s_gen++;
+        s_result_ready = false;
+        s_result_logged = false;
         memset(&s_result, 0, sizeof(s_result));
+        need_wake = (s_mode_active && s_has_activity);
     }
 
     if (s_lock) {
         xSemaphoreGive(s_lock);
+    }
+    if (need_wake) {
+        wake_worker();
     }
 }
 
@@ -271,35 +442,49 @@ void predict_engine_clear_history(void)
     s_history_len = 0;
     s_history[0] = '\0';
     s_has_activity = false;
-    s_prediction_ready = false;
+    s_gen++;
+    s_result_ready = false;
+    s_result_logged = false;
     memset(&s_result, 0, sizeof(s_result));
     s_last_input_us = esp_timer_get_time();
     s_clear_flash_until_us = s_last_input_us + 250000ULL;
-
-    if (s_strategies[s_active_idx] && s_strategies[s_active_idx]->reset) {
-        s_strategies[s_active_idx]->reset();
-    }
-    ESP_LOGI(TAG, "history cleared");
+    evt_ring_push_locked(EVT_RESET_ALL, 0);
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
+
+    wake_worker();
+    ESP_LOGI(TAG, "history cleared");
 }
 
 uint8_t predict_engine_select_strategy(uint8_t index)
 {
+    bool need_wake = false;
+    uint8_t current = 0;
+    const char *name = NULL;
+
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
     if (index < STRATEGY_COUNT) {
         s_active_idx = index;
-        ESP_LOGI(TAG, "strategy -> %u (%s)", s_active_idx, s_strategies[s_active_idx]->name);
-        if (s_prediction_ready && s_has_activity) {
-            recompute_predictions_locked();
-        }
+        s_gen++;
+        s_result_ready = false;
+        s_result_logged = false;
+        memset(&s_result, 0, sizeof(s_result));
+        need_wake = (s_mode_active && s_has_activity);
+        name = s_strategies[s_active_idx]->name;
     }
-    uint8_t current = s_active_idx;
+    current = s_active_idx;
     if (s_lock) {
         xSemaphoreGive(s_lock);
+    }
+
+    if (name) {
+        ESP_LOGI(TAG, "strategy -> %u (%s)", current, name);
+    }
+    if (need_wake) {
+        wake_worker();
     }
     return current;
 }
@@ -348,23 +533,63 @@ void predict_engine_render(void)
     uint8_t active_idx = 0;
     bool show_predictions = false;
     bool show_clear_flash = false;
+    bool need_wake = false;
+    bool do_log = false;
+    int64_t log_infer_us = 0;
+    int8_t log_core = -1;
+    const char *log_name = NULL;
+    char log_buf[CONFIG_KEYBOARD_PREDICT_BUFFER_SIZE + 1] = {0};
     predict_result_t result_copy = {0};
 
     if (s_lock) {
         xSemaphoreTake(s_lock, portMAX_DELAY);
     }
-    if (s_has_activity && !s_prediction_ready &&
-            (now_us - s_last_input_us >= (uint64_t)s_idle_ms * 1000ULL)) {
-        recompute_predictions_locked();
-    }
     active_idx = s_active_idx;
-    show_predictions = s_prediction_ready && (s_result.count > 0);
     show_clear_flash = (now_us < s_clear_flash_until_us);
-    if (show_predictions) {
-        result_copy = s_result;
+
+    if (s_has_activity &&
+            (now_us - s_last_input_us >= (uint64_t)s_idle_ms * 1000ULL)) {
+        if (s_result_ready && s_result_gen == s_gen && s_result_idx == s_active_idx) {
+            result_copy = s_result;
+            show_predictions = (result_copy.count > 0);
+            if (!s_result_logged) {
+                s_result_logged = true;
+                do_log = true;
+                log_infer_us = s_result_infer_us;
+                log_core = s_result_core;
+                log_name = s_strategies[s_active_idx]->name;
+                memcpy(log_buf, s_history, s_history_len + 1);
+            }
+        } else if (s_worker_done_gen != s_gen) {
+            need_wake = true;
+        }
     }
     if (s_lock) {
         xSemaphoreGive(s_lock);
+    }
+
+    if (need_wake) {
+        wake_worker();
+    }
+
+    if (do_log && log_name) {
+        if (result_copy.count > 0) {
+            char cand_str[PREDICT_MAX_CANDIDATES * 3 + 1] = {0};
+            size_t pos = 0;
+            for (size_t i = 0; i < result_copy.count && pos + 3 < sizeof(cand_str); i++) {
+                if (i > 0) {
+                    cand_str[pos++] = ',';
+                }
+                cand_str[pos++] = (result_copy.items[i].ch == ' ') ? '_' : result_copy.items[i].ch;
+            }
+            ESP_LOGI(TAG, "[%s] core=%d buf=\"%s\" -> [%s] (%.1fms)",
+                     log_name, (int)log_core, log_buf, cand_str,
+                     (float)log_infer_us / 1000.0f);
+        } else {
+            ESP_LOGI(TAG, "[%s] core=%d buf=\"%s\" -> [gated] (%.1fms)",
+                     log_name, (int)log_core, log_buf,
+                     (float)log_infer_us / 1000.0f);
+        }
     }
 
     uint8_t base_val = rgb_matrix_get_val();

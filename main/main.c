@@ -115,5 +115,5 @@ void app_main(void)
     };
     keyboard_button_register_cb(kbd_handle, cb_cfg, NULL);
 
-    xTaskCreate(light_progress_task, "light_progress_task", 6144, NULL, 5, &light_progress_task_handle);
+    xTaskCreatePinnedToCore(light_progress_task, "light_progress_task", 4096, NULL, 5, &light_progress_task_handle, 0);
 }

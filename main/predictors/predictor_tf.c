@@ -19,6 +19,10 @@
 #include <string.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#endif
 
 static const char *TAG = "predictor_tf";
 
@@ -209,6 +213,12 @@ static void ctx_predict(tf_ctx_t *ctx, const char *history, size_t len, predict_
                             gru_char_to_id(norm[i]),
                             is_last, is_last ? s_last_probs : NULL);
             steps_run++;
+#ifdef ESP_PLATFORM
+            if ((steps_run & 3) == 0 && !is_last) {
+                /* Yield briefly on multi-token replays so Core 1 IDLE TWDT stays fed */
+                vTaskDelay(1);
+            }
+#endif
         }
 
         memcpy(s_synced_hist, norm, (size_t)nlen + 1);
@@ -247,7 +257,7 @@ static void ctx_predict(tf_ctx_t *ctx, const char *history, size_t len, predict_
 
     /* Confidence / Top-p nucleus gating */
     if (top1 < 0.14f || entropy > 3.6f) {
-        ESP_LOGI(TAG, "[%s] gated (steps=%d, %.1fms, top1=%.0f%%, H=%.2f)",
+        ESP_LOGD(TAG, "[%s] gated (steps=%d, %.1fms, top1=%.0f%%, H=%.2f)",
                  ctx->model_name, steps_run, (float)dt_us / 1000.0f, top1 * 100.0f, entropy);
         return;
     }
@@ -284,7 +294,7 @@ static void ctx_predict(tf_ctx_t *ctx, const char *history, size_t len, predict_
         }
     }
 
-    ESP_LOGI(TAG, "[%s] steps=%d, %.1fms, top1=%.0f%%, H=%.2f, kept=%u",
+    ESP_LOGD(TAG, "[%s] steps=%d, %.1fms, top1=%.0f%%, H=%.2f, kept=%u",
              ctx->model_name, steps_run, (float)dt_us / 1000.0f, top1 * 100.0f, entropy, (unsigned)out->count);
 }
 

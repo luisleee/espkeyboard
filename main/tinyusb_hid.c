@@ -130,8 +130,8 @@ esp_err_t tinyusb_hid_init(void)
 
     s_tinyusb_hid->hid_queue = xQueueCreate(10, sizeof(hid_report_t));   // Adjust queue length and item size as per your requirement
     ESP_GOTO_ON_FALSE(s_tinyusb_hid->hid_queue, ESP_ERR_NO_MEM, fail, TAG, "xQueueCreate failed");
-    xTaskCreate(tusb_device_task, "TinyUSB", 4096, NULL, 5, NULL);
-    xTaskCreate(tinyusb_hid_task, "tinyusb_hid_task", 4096, NULL, 5, &s_tinyusb_hid->task_handle);
+    xTaskCreatePinnedToCore(tusb_device_task, "TinyUSB", 4096, NULL, 5, NULL, 0);
+    xTaskCreatePinnedToCore(tinyusb_hid_task, "tinyusb_hid_task", 4096, NULL, 5, &s_tinyusb_hid->task_handle, 0);
     xTaskNotifyGive(s_tinyusb_hid->task_handle);
     return ret;
 fail:
